@@ -14,6 +14,7 @@
 #![no_std]
 
 use core::cmp::Ordering;
+use core::fmt;
 use core::ops::{Add, AddAssign, Sub, SubAssign};
 
 /// An unsigned integer type that can serve as the underlying storage for a serial number.
@@ -109,6 +110,14 @@ impl<T: SerialPrimitive> Serial<T> {
     #[inline]
     pub fn precedes(self, other: Self) -> bool {
         matches!(self.partial_cmp(&other), Some(Ordering::Less))
+    }
+}
+
+/// Forwards to the underlying value's `Display`, so a serial number prints just like its raw value.
+impl<T: SerialPrimitive + fmt::Display> fmt::Display for Serial<T> {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 
