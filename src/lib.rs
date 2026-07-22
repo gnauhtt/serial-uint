@@ -5,11 +5,10 @@
 //! is the predecessor of `0`, so `Serial(MAX) < Serial(0)`.
 //!
 //! - Add / subtract an offset: `Serial + T` / `Serial - T`, both wraparound operations.
-//! - Wraparound comparison: implements `PartialOrd`. When two serial numbers are exactly half a
-//!   cycle apart, their ordering is undefined and `partial_cmp` returns `None` (this is why
-//!   `PartialOrd` is used instead of `Ord`).
+//! - Wraparound comparison via [`Serial::serial_cmp`]. When two serial numbers are exactly half a
+//!   cycle apart, their ordering is undefined and the method returns `None`.
 //!
-//! Generics support `u8` / `u16` / `u32` / `u64` / `u128` / `usize` and other widths.
+//! Generics support `u8` / `u16` / `u32` / `u64` / `u128` / `usize`.
 
 #![no_std]
 
@@ -19,9 +18,13 @@ use core::ops::{Add, AddAssign, Sub, SubAssign};
 
 /// An unsigned integer type that can serve as the underlying storage for a serial number.
 ///
-/// Already implemented for `u8`/`u16`/`u32`/`u64`/`u128`/`usize`; usually no manual implementation
-/// is needed.
-pub trait SerialPrimitive: Copy + Ord {
+/// Implemented for `u8`/`u16`/`u32`/`u64`/`u128`/`usize`. This trait is sealed so that the serial
+/// arithmetic invariants cannot be violated by external implementations.
+mod private {
+    pub trait Sealed {}
+}
+
+pub trait SerialPrimitive: private::Sealed + Copy + Ord {
     /// The "half cycle" size of the wraparound space, i.e. `2^(BITS-1)`.
     ///
     /// Per RFC 1982 the largest valid addend is `HALF - 1`; `HALF` itself already lies in the
@@ -44,6 +47,8 @@ macro_rules! impl_serial_primitive {
             fn wrapping_sub(self, rhs: Self) -> Self { <$t>::wrapping_sub(self, rhs) }
         }
 
+        impl private::Sealed for $t {}
+
         /// Compare equality directly against the underlying raw value: `raw == serial`.
         impl PartialEq<Serial<$t>> for $t {
             #[inline]
@@ -52,16 +57,6 @@ macro_rules! impl_serial_primitive {
             }
         }
 
-        /// Wraparound ordering against a serial number: `raw <cmp> serial`.
-        ///
-        /// The raw value is treated as `Serial(raw)`, so the comparison uses RFC 1982
-        /// wraparound semantics (and yields `None` when half a cycle apart).
-        impl PartialOrd<Serial<$t>> for $t {
-            #[inline]
-            fn partial_cmp(&self, other: &Serial<$t>) -> Option<Ordering> {
-                Serial(*self).partial_cmp(other)
-            }
-        }
     )+};
 }
 
@@ -77,7 +72,7 @@ impl_serial_primitive!(u8, u16, u32, u64, u128, usize);
 /// let a = Serial::<u8>::new(250);
 /// let b = a + 10; // wraparound: 250 + 10 = 4
 /// assert_eq!(b.value(), 4);
-/// assert!(a < b); // wraparound comparison: a precedes b
+/// assert!(a.precedes(b)); // wraparound comparison: a precedes b
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Serial<T>(T);
@@ -91,7 +86,13 @@ impl<T: SerialPrimitive> Serial<T> {
 
     /// Returns the underlying raw value.
     #[inline]
-    pub fn value(self) -> T {
+    pub const fn value(self) -> T {
+        self.0
+    }
+
+    /// Returns the underlying raw value.
+    #[inline]
+    pub const fn into_inner(self) -> T {
         self.0
     }
 
@@ -109,7 +110,58 @@ impl<T: SerialPrimitive> Serial<T> {
     /// Returns `false` when the two are exactly half a cycle apart and their ordering is undefined.
     #[inline]
     pub fn precedes(self, other: Self) -> bool {
-        matches!(self.partial_cmp(&other), Some(Ordering::Less))
+        matches!(self.serial_cmp(other), Some(Ordering::Less))
+    }
+
+    /// Compares two serial numbers using RFC 1982 semantics.
+    ///
+    /// This is an explicit method instead of a `PartialOrd` implementation because serial-number
+    /// ordering is not transitive across the entire number space. Values exactly half a cycle
+    /// apart have undefined ordering and return `None`.
+    #[inline]
+    pub fn serial_cmp(self, other: Self) -> Option<Ordering> {
+        if self.0 == other.0 {
+            return Some(Ordering::Equal);
+        }
+        let d = other.0.wrapping_sub(self.0);
+        if d == T::HALF {
+            None
+        } else if d < T::HALF {
+            Some(Ordering::Less)
+        } else {
+            Some(Ordering::Greater)
+        }
+    }
+
+    /// Compares this serial number with a raw value using RFC 1982 semantics.
+    #[inline]
+    pub fn serial_cmp_value(self, other: T) -> Option<Ordering> {
+        self.serial_cmp(Serial(other))
+    }
+
+    /// Adds a valid RFC 1982 offset, returning `None` when the offset is at least half a cycle.
+    #[inline]
+    pub fn checked_add(self, rhs: T) -> Option<Self> {
+        (rhs < T::HALF).then(|| Serial(self.0.wrapping_add(rhs)))
+    }
+
+    /// Adds any offset with unconditional wraparound semantics.
+    #[inline]
+    pub fn wrapping_add(self, rhs: T) -> Self {
+        Serial(self.0.wrapping_add(rhs))
+    }
+
+    /// Subtracts any offset with unconditional wraparound semantics.
+    #[inline]
+    pub fn wrapping_sub(self, rhs: T) -> Self {
+        Serial(self.0.wrapping_sub(rhs))
+    }
+}
+
+impl<T: SerialPrimitive> From<T> for Serial<T> {
+    #[inline]
+    fn from(value: T) -> Self {
+        Serial(value)
     }
 }
 
@@ -129,50 +181,16 @@ impl<T: SerialPrimitive> PartialEq<T> for Serial<T> {
     }
 }
 
-/// Wraparound ordering against a raw value: `serial <cmp> raw`.
-///
-/// The raw value is treated as `Serial(raw)`, so the comparison uses RFC 1982 wraparound
-/// semantics (and yields `None` when half a cycle apart).
-impl<T: SerialPrimitive> PartialOrd<T> for Serial<T> {
-    #[inline]
-    fn partial_cmp(&self, other: &T) -> Option<Ordering> {
-        self.partial_cmp(&Serial(*other))
-    }
-}
-
-impl<T: SerialPrimitive> PartialOrd for Serial<T> {
-    /// RFC 1982 wraparound comparison.
-    ///
-    /// Let the wraparound difference be `d = other - self` (wraparound):
-    /// - `d == 0` → equal
-    /// - `0 < d < HALF` → `self < other`
-    /// - `d > HALF` → `self > other`
-    /// - `d == HALF` → undefined, returns `None`
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        if self.0 == other.0 {
-            return Some(Ordering::Equal);
-        }
-        let d = other.0.wrapping_sub(self.0);
-        if d == T::HALF {
-            None
-        } else if d < T::HALF {
-            Some(Ordering::Less)
-        } else {
-            Some(Ordering::Greater)
-        }
-    }
-}
-
 impl<T: SerialPrimitive> Add<T> for Serial<T> {
     type Output = Serial<T>;
     /// Adds an offset (wraparound).
     ///
     /// Per RFC 1982 the addend must be in `[0, HALF - 1]`; larger values are undefined. This is
-    /// checked with `debug_assert!` (debug builds only) and otherwise still wraps.
+    /// checked in every build. Use [`Serial::wrapping_add`] when unrestricted wraparound is wanted.
     #[inline]
     fn add(self, rhs: T) -> Serial<T> {
-        debug_assert!(rhs < T::HALF, "addend must be < HALF per RFC 1982");
-        Serial(self.0.wrapping_add(rhs))
+        self.checked_add(rhs)
+            .expect("addend must be < HALF per RFC 1982")
     }
 }
 
@@ -181,22 +199,23 @@ impl<T: SerialPrimitive> Sub<T> for Serial<T> {
     /// Subtracts an offset (wraparound).
     #[inline]
     fn sub(self, rhs: T) -> Serial<T> {
-        Serial(self.0.wrapping_sub(rhs))
+        self.wrapping_sub(rhs)
     }
 }
 
 impl<T: SerialPrimitive> AddAssign<T> for Serial<T> {
     #[inline]
     fn add_assign(&mut self, rhs: T) {
-        debug_assert!(rhs < T::HALF, "addend must be < HALF per RFC 1982");
-        self.0 = self.0.wrapping_add(rhs);
+        *self = self
+            .checked_add(rhs)
+            .expect("addend must be < HALF per RFC 1982");
     }
 }
 
 impl<T: SerialPrimitive> SubAssign<T> for Serial<T> {
     #[inline]
     fn sub_assign(&mut self, rhs: T) {
-        self.0 = self.0.wrapping_sub(rhs);
+        *self = self.wrapping_sub(rhs);
     }
 }
 
@@ -233,8 +252,8 @@ mod tests {
     fn ordering_basic() {
         let a = Serial::<u32>::new(1);
         let b = Serial::<u32>::new(2);
-        assert!(a < b);
-        assert!(b > a);
+        assert_eq!(a.serial_cmp(b), Some(Ordering::Less));
+        assert_eq!(b.serial_cmp(a), Some(Ordering::Greater));
         assert_eq!(a, Serial::<u32>::new(1));
     }
 
@@ -243,13 +262,13 @@ mod tests {
         // MAX is the predecessor of 0
         let max = Serial::<u8>::new(u8::MAX);
         let zero = Serial::<u8>::new(0);
-        assert!(max < zero);
-        assert!(zero > max);
+        assert!(max.precedes(zero));
+        assert_eq!(zero.serial_cmp(max), Some(Ordering::Greater));
 
         // 250 precedes 4 (difference 10, less than the half cycle 128)
         let a = Serial::<u8>::new(250);
         let b = Serial::<u8>::new(4);
-        assert!(a < b);
+        assert!(a.precedes(b));
     }
 
     #[test]
@@ -257,10 +276,8 @@ mod tests {
         // Exactly half a cycle apart -> undefined
         let a = Serial::<u8>::new(0);
         let b = Serial::<u8>::new(128);
-        assert_eq!(a.partial_cmp(&b), None);
-        assert_eq!(b.partial_cmp(&a), None);
-        assert!(!(a < b));
-        assert!(!(a > b));
+        assert_eq!(a.serial_cmp(b), None);
+        assert_eq!(b.serial_cmp(a), None);
         assert!(!a.precedes(b));
     }
 
@@ -287,34 +304,66 @@ mod tests {
     }
 
     #[test]
-    fn ord_with_raw_value_both_directions() {
+    fn compare_with_raw_value() {
         let a = Serial::<u8>::new(250);
-        // serial <cmp> raw, wraparound: 250 precedes 4 (distance 10)
-        assert!(a < 4u8);
-        assert!(a <= 4u8);
-        assert!(a > 200u8);
-        // raw <cmp> serial, symmetric
-        assert!(4u8 > a);
-        assert!(200u8 < a);
-        // MAX precedes 0
-        assert!(Serial::<u8>::new(u8::MAX) < 0u8);
-        assert!(0u8 > Serial::<u8>::new(u8::MAX));
+        assert_eq!(a.serial_cmp_value(4), Some(Ordering::Less));
+        assert_eq!(a.serial_cmp_value(200), Some(Ordering::Greater));
+        assert_eq!(
+            Serial::<u8>::new(u8::MAX).serial_cmp_value(0),
+            Some(Ordering::Less)
+        );
     }
 
     #[test]
-    fn ord_with_raw_value_undefined_at_half() {
+    fn compare_with_raw_value_undefined_at_half() {
         let a = Serial::<u8>::new(0);
-        // exactly half a cycle apart -> undefined
-        assert_eq!(a.partial_cmp(&128u8), None);
-        assert_eq!(128u8.partial_cmp(&a), None);
-        assert!(!(a < 128u8));
-        assert!(!(a > 128u8));
+        assert_eq!(a.serial_cmp_value(128), None);
     }
 
     #[test]
     fn works_across_widths() {
-        assert!(Serial::<u16>::new(u16::MAX) < Serial::<u16>::new(0));
-        assert!(Serial::<u64>::new(u64::MAX) < Serial::<u64>::new(0));
+        assert!(Serial::<u16>::new(u16::MAX).precedes(Serial::new(0)));
+        assert!(Serial::<u64>::new(u64::MAX).precedes(Serial::new(0)));
         assert_eq!((Serial::<u128>::new(u128::MAX) + 1).value(), 0);
+    }
+
+    #[test]
+    fn checked_and_wrapping_add_have_explicit_boundaries() {
+        let zero = Serial::<u8>::new(0);
+        assert_eq!(zero.checked_add(127), Some(Serial::new(127)));
+        assert_eq!(zero.checked_add(128), None);
+        assert_eq!(zero.checked_add(u8::MAX), None);
+        assert_eq!(zero.wrapping_add(u8::MAX), Serial::new(u8::MAX));
+    }
+
+    #[test]
+    #[should_panic(expected = "addend must be < HALF")]
+    fn add_operator_rejects_invalid_offset_in_every_build() {
+        let _ = Serial::<u8>::new(0) + 128;
+    }
+
+    #[test]
+    fn u8_comparison_matches_rfc_formula_exhaustively() {
+        for raw_a in u8::MIN..=u8::MAX {
+            for raw_b in u8::MIN..=u8::MAX {
+                let a = Serial::new(raw_a);
+                let b = Serial::new(raw_b);
+                let distance = raw_b.wrapping_sub(raw_a);
+                let expected = match distance {
+                    0 => Some(Ordering::Equal),
+                    128 => None,
+                    1..=127 => Some(Ordering::Less),
+                    _ => Some(Ordering::Greater),
+                };
+                assert_eq!(a.serial_cmp(b), expected);
+                assert_eq!(a.distance_to(b), distance);
+            }
+        }
+    }
+
+    #[test]
+    fn conversions_expose_the_inner_value() {
+        let serial = Serial::from(42u16);
+        assert_eq!(serial.into_inner(), 42);
     }
 }

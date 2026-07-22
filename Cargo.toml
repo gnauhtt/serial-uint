@@ -1,7 +1,8 @@
 [package]
 name = "serial-uint"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
+rust-version = "1.85"
 authors = ["gnauhtt <1290824052@qq.com>"]
 description = "Generic serial number (RFC 1982) arithmetic with wraparound add/sub and comparison, no_std."
 documentation = "https://docs.rs/serial-uint"

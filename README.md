@@ -9,9 +9,8 @@ predecessor of `0`, so `Serial(MAX) < Serial(0)`.
 - `no_std` — depends only on `core`.
 - Generic over `u8` / `u16` / `u32` / `u64` / `u128` / `usize`.
 - Wraparound add / subtract with an offset.
-- RFC 1982 wraparound comparison via `PartialOrd`. When two values are exactly half a cycle apart
-  their ordering is undefined and `partial_cmp` returns `None` (this is why `PartialOrd` is used
-  instead of `Ord`).
+- RFC 1982 wraparound comparison via `serial_cmp` and `precedes`. When two values are exactly half
+  a cycle apart their ordering is undefined and `serial_cmp` returns `None`.
 - Compare and test equality directly against the raw underlying value, in both directions.
 
 ## Usage
@@ -24,17 +23,16 @@ let b = a + 10; // wraparound: 250 + 10 = 4
 assert_eq!(b.value(), 4);
 
 // wraparound comparison: a precedes b
-assert!(a < b);
+assert!(a.precedes(b));
 
 // MAX is the predecessor of 0
-assert!(Serial::<u8>::new(u8::MAX) < Serial::<u8>::new(0));
+assert!(Serial::<u8>::new(u8::MAX).precedes(Serial::new(0)));
 
 // compare directly against a raw value (also wraparound)
-assert!(a < 4u8);
-assert!(4u8 > a);
+assert_eq!(a.serial_cmp_value(4), Some(core::cmp::Ordering::Less));
 
 // exactly half a cycle apart -> undefined ordering
-assert_eq!(Serial::<u8>::new(0).partial_cmp(&128u8), None);
+assert_eq!(Serial::<u8>::new(0).serial_cmp_value(128), None);
 ```
 
 ## Semantics
@@ -48,8 +46,13 @@ For two serial numbers, let `d = (other - self) mod 2^BITS`:
 | `d == HALF`       | undefined (`None`) |
 | `d > HALF`        | `self > other`|
 
-where `HALF = 2^(BITS-1)`. Per RFC 1982 the largest valid addend is `HALF - 1`; larger addends are
-undefined and trigger a `debug_assert!` in debug builds.
+where `HALF = 2^(BITS-1)`. This relation is intentionally exposed as methods rather than
+`PartialOrd`: over the entire number space it is not transitive, so it cannot satisfy Rust's
+`PartialOrd` contract. Only compare serial numbers known to be within half a cycle of each other.
+
+Per RFC 1982 the largest valid addend is `HALF - 1`. The `+` and `+=` operators reject larger
+offsets in every build. Use `checked_add` to handle invalid offsets without panicking, or
+`wrapping_add` when unrestricted integer wraparound is explicitly intended.
 
 ## License
 
